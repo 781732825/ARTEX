@@ -1,20 +1,18 @@
 package server
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
-	"unicode/utf8"
-)
 
+	"github.com/Autumn-27/artex/internal/sandbox"
+)
 // Workspace file manager — browse / view / edit / download / upload / delete the
 // shared work dir (s.m.dir), where all agents write their artifacts. Every path is
 // confined to the work dir root (traversal via ".." is neutralised). All routes sit
@@ -36,7 +34,12 @@ func (s *Server) wsResolve(rel string) (string, bool) {
 	if abs != base && !strings.HasPrefix(abs, base+string(os.PathSeparator)) {
 		return "", false
 	}
-	return abs, true
+	// Block symlink escapes planted by a compromised sandbox container.
+	resolved, ok := sandbox.CheckPathWithinRoot(base, abs)
+	if !ok {
+		return "", false
+	}
+	return resolved, true
 }
 
 // wsRel renders an absolute path back as a workspace-relative path (forward slashes).
@@ -119,20 +122,13 @@ func (s *Server) wsRead(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "是目录，不能作为文件读取")
 		return
 	}
-	if fi.Size() > maxWorkspaceRead {
-		writeJSON(w, 200, map[string]any{"path": s.wsRel(abs), "size": fi.Size(), "too_large": true, "binary": true})
-		return
-	}
-	data, err := os.ReadFile(abs)
+	f, err := os.Open(abs)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
-		writeJSON(w, 200, map[string]any{"path": s.wsRel(abs), "size": fi.Size(), "binary": true})
-		return
-	}
-	writeJSON(w, 200, map[string]any{"path": s.wsRel(abs), "size": fi.Size(), "binary": false, "content": string(data)})
+	defer f.Close()
+	writeTextFile(w, s.wsRel(abs), f, fi.Size())
 }
 
 // POST /api/workspace/write  {path, content} — create/overwrite a text file.
@@ -223,7 +219,7 @@ func (s *Server) wsDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	name := filepath.Base(abs)
 	// RFC 5987 filename* keeps non-ASCII names intact; plain filename is the fallback.
-	w.Header().Set("Content-Disposition", "attachment; filename=\""+sanitizeFilename(name)+"\"; filename*=UTF-8''"+url.PathEscape(name))
+	setFileDisposition(w, "attachment", name)
 	http.ServeFile(w, r, abs)
 }
 
@@ -236,9 +232,11 @@ func (s *Server) wsPreview(w http.ResponseWriter, r *http.Request) {
 	if filepath.IsAbs(rawPath) {
 		base := filepath.Clean(s.m.dir)
 		candidate := filepath.Clean(rawPath)
-		ok = candidate == base || strings.HasPrefix(candidate, base+string(os.PathSeparator))
-		if ok {
-			abs = candidate
+		if resolved, within := sandbox.CheckPathWithinRoot(base, candidate); within {
+			abs = resolved
+			ok = true
+		} else {
+			ok = false
 		}
 	}
 	if !ok {
@@ -265,7 +263,7 @@ func (s *Server) wsPreview(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 415, "仅支持图片预览")
 		return
 	}
-	if s.m.pg.GetBool(settingScreenshotTimestamp, false) {
+	if s.m.pg.GetBool(settingScreenshotTimestamp, defaultScreenshotTimestamp) {
 		rawRel := filepath.ToSlash(strings.TrimPrefix(strings.TrimSpace(rawPath), "/"))
 		rel := filepath.ToSlash(s.wsRel(abs))
 		if strings.HasPrefix(rawRel, "findings/screenshots/") || strings.HasPrefix(rel, "findings/screenshots/") || strings.Contains(rel, "/findings/screenshots/") {
@@ -290,9 +288,14 @@ func (s *Server) findSessionPreview(rawPath string) (string, bool) {
 	if rel == "." || !strings.HasPrefix(rel, prefix) || strings.Contains(rel, ".."+string(os.PathSeparator)) {
 		return "", false
 	}
-	base := filepath.Join(filepath.Clean(s.m.dir), "sessions")
-	matches, err := filepath.Glob(filepath.Join(base, "*", filepath.FromSlash(rel)))
-	if err != nil || len(matches) == 0 {
+	root := filepath.Clean(s.m.dir)
+	var matches []string
+	for _, sub := range []string{"sessions", "tasks"} {
+		if found, err := filepath.Glob(filepath.Join(root, sub, "*", filepath.FromSlash(rel))); err == nil {
+			matches = append(matches, found...)
+		}
+	}
+	if len(matches) == 0 {
 		return "", false
 	}
 	var newest string

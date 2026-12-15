@@ -5,7 +5,7 @@
 
 import type { ChatMention } from "@/lib/chat-mentions";
 import { MOCK } from "@/lib/mock/enabled";
-import { mockHandle } from "@/lib/mock/handler";
+import { mockHandle, mockTaskFileURL } from "@/lib/mock/handler";
 import type {
   ActiveFindingRetest,
   Activity,
@@ -24,6 +24,8 @@ import type {
   Company,
   CompanyScopeMutation,
   CompanyScopeRule,
+  ContainerProxyRoute,
+  ContainerRouteStatusItem,
   Conversation,
   ConvTokenSummary,
   CoverageAssetRefs,
@@ -33,9 +35,9 @@ import type {
   DeleteTaskOptions,
   DeleteTaskResult,
   Edge,
+  EgressBlacklistRule,
+  EgressBlacklistState,
   EgressReport,
-  ProxyPoolEntry,
-  ProxySwitchLog,
   EvidenceBodyPreview,
   ExplorationNodePage,
   ExplorationNodeQuery,
@@ -44,7 +46,6 @@ import type {
   FindingCaseDetail,
   FindingCasePage,
   FindingCaseReviewRun,
-  FindingCaseSuggestion,
   FindingDeepenResponse,
   FindingGroupsPage,
   FindingQuery,
@@ -54,14 +55,14 @@ import type {
   FindingsPage,
   FindingTraffic,
   FindingTrafficDetail,
-  RepeaterSendRequest,
-  RepeaterSendResponse,
   IntelligencePage,
   IntentAsset,
   InterceptApprovalFilter,
+  InterceptApprovalPage,
   InterceptApprovalRow,
   InterceptDetail,
   InterceptPending,
+  InterceptPendingSummary,
   InterceptRule,
   JudgeConfig,
   JudgeUsage,
@@ -76,12 +77,21 @@ import type {
   MCPTool,
   MissingSkill,
   ModelTokenStat,
+  AnnualReport,
   NotificationChannel,
   NotificationDelivery,
   NotificationFilter,
   NotificationMeta,
   PromptVar,
   PromptVersion,
+  ProxyPoolEntry,
+  ProxyRoutesState,
+  ProxySwitchLog,
+  RepeaterSendRequest,
+  RepeaterSendResponse,
+  SandboxContainerInfo,
+  SandboxGlobalStatus,
+  SandboxRuntimeOverrides,
   SessionTokenUsage,
   Settings,
   Severity,
@@ -90,6 +100,7 @@ import type {
   SSProject,
   SSTask,
   Stats,
+  SystemMetrics,
   Task,
   TaskArchive,
   TaskArchivePage,
@@ -97,6 +108,7 @@ import type {
   TaskAssetScopeMutation,
   TaskCategory,
   TaskConstraint,
+  TaskFileListing,
   TaskGoal,
   TaskIntelligence,
   TaskLLMResolutions,
@@ -109,16 +121,18 @@ import type {
   Tool,
   ToolStat,
   TrafficDetail,
+  TrafficDNSResp,
   TrafficEvidenceRef,
   TrafficEvidenceRole,
   TrafficHost,
+  TrafficNetFlow,
+  TrafficNetFlowsResp,
   TrafficResp,
   UpdateCheck,
   UpdateSettings,
   UsageStats,
   WorkspaceFile,
   WorkspaceListing,
-  SystemMetrics,
 } from "@/lib/types";
 
 /**
@@ -144,10 +158,101 @@ function getToken(): string | null {
   return localStorage.getItem("artex_token");
 }
 
+let basicAuthReloading = false;
+let basicAuthProbe: Promise<void> | null = null;
+
+// Renew the outer gate through a page navigation, where the browser can send
+// Basic credentials without replacing an API request's Bearer authorization.
+// Keep the admin token and collapse concurrent failures into one reload.
+export async function apiFetch(input: string, init?: RequestInit): Promise<Response> {
+  if (basicAuthReloading) throw new Error("访问验证已过期，正在重新验证");
+  const response = await fetch(input, init);
+  if (basicAuthReloading) throw new Error("访问验证已过期，正在重新验证");
+  if (response.status === 401 && response.headers.get("X-Artex-Auth") === "basic") {
+    basicAuthReloading = true;
+    window.location.reload();
+    throw new Error("访问验证已过期，正在重新验证");
+  }
+  return response;
+}
+
+export interface BackupStatus {
+  // 已上传、等待重启时恢复的备份。
+  pending: boolean;
+  // 本次启动时执行的恢复结果；未执行恢复时为 null。
+  last_restore: {
+    id?: string;
+    applied: boolean;
+    error?: string;
+    at: string;
+    source_version?: string;
+    backup_created_at?: string;
+  } | null;
+}
+
+export type McpServerScope = "read" | "task:create" | "task:control";
+
+export interface McpServerSettings {
+  enabled: boolean;
+  path: string;
+  basic_auth_enabled: boolean;
+  allowed_ips: string[];
+  trusted_proxies: string[];
+  // 服务端按 /mcp 的同一套规则解析出的、当前管理员请求的来源地址。
+  client_ip?: string;
+}
+
+export interface McpServerToken {
+  id: number;
+  name: string;
+  token_prefix: string;
+  scopes: McpServerScope[];
+  company_ids: number[];
+  max_active_tasks: number;
+  max_tasks_per_hour: number;
+  expires_at: string | null;
+  last_used_at: string | null;
+  revoked_at: string | null;
+  created_at: string;
+}
+
+export interface McpServerTokenInput {
+  name: string;
+  scopes: McpServerScope[];
+  company_ids: number[];
+  max_active_tasks: number;
+  max_tasks_per_hour: number;
+  expires_in_days: number;
+}
+
+export interface McpServerAuditEntry {
+  id: number;
+  token_id: number;
+  token_name: string;
+  tool: string;
+  args: string;
+  ok: boolean;
+  result: string;
+  remote_addr: string;
+  duration_ms: number;
+  created_at: string;
+}
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    public readonly code?: string,
+    public readonly params?: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
 export async function http<T>(path: string, init?: RequestInit): Promise<T> {
   if (MOCK) return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
   const token = getToken();
-  const r = await fetch(`/api${path}`, {
+  const r = await apiFetch(`/api${path}`, {
     ...init,
     headers: {
       ...(init?.body ? { "Content-Type": "application/json" } : {}),
@@ -155,26 +260,29 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
       ...(init?.headers as Record<string, string> | undefined),
     },
   });
-  if (r.status === 401) {
-    if (typeof window !== "undefined") {
-      localStorage.removeItem("artex_token");
-      document.cookie = "artex_token=; path=/; max-age=0";
-      window.location.href = "/login";
-    }
-    throw new Error("未授权");
-  }
   if (!r.ok) {
-    const fallback = `${init?.method ?? "GET"} ${path}: ${r.status}`;
+    const fallback = r.status === 401 ? "未授权" : `${init?.method ?? "GET"} ${path}: ${r.status}`;
     let message = fallback;
+    let code: string | undefined = r.status === 401 ? "unauthorized" : undefined;
+    let params: Record<string, unknown> | undefined;
     try {
-      const payload = (await r.json()) as { error?: unknown };
+      const payload = (await r.json()) as { error?: unknown; code?: unknown; params?: unknown };
       if (typeof payload.error === "string" && payload.error.trim()) {
         message = payload.error.trim();
+      }
+      if (typeof payload.code === "string") code = payload.code;
+      if (payload.params && typeof payload.params === "object" && !Array.isArray(payload.params)) {
+        params = payload.params as Record<string, unknown>;
       }
     } catch {
       // Keep the status-based fallback for empty or non-JSON error responses.
     }
-    throw new Error(message);
+    if (r.status === 401 && typeof window !== "undefined") {
+      localStorage.removeItem("artex_token");
+      document.cookie = "artex_token=; path=/; max-age=0";
+      window.location.href = "/login";
+    }
+    throw new ApiError(message, code, params);
   }
   if (r.status === 204) return undefined as T;
   return r.json();
@@ -236,7 +344,19 @@ export function openSSE(path: string): EventSource {
   // Same-origin streams already send cookies. Only opt into cross-port cookies
   // for the local Next/Go dev pair; keep custom remote SSE endpoints unchanged.
   const local = ["localhost", "127.0.0.1", "[::1]"].includes(target.hostname);
-  return new EventSource(url, { withCredentials: local && target.hostname === window.location.hostname });
+  const source = new EventSource(url, { withCredentials: local && target.hostname === window.location.hostname });
+  source.addEventListener("error", () => {
+    // EventSource hides the response status. Probe a same-origin auth endpoint
+    // to distinguish an expired gate from an ordinary stream/network failure.
+    if (basicAuthProbe !== null || basicAuthReloading) return;
+    basicAuthProbe = apiFetch("/api/auth/status", { cache: "no-store" })
+      .then(() => undefined)
+      .catch(() => undefined)
+      .finally(() => {
+        basicAuthProbe = null;
+      });
+  });
+  return source;
 }
 
 const get = <T>(p: string) => http<T>(p);
@@ -298,6 +418,9 @@ export type ScheduleInput = {
   start_time: string;
   end_time?: string;
   start_immediately?: boolean;
+  proxy_mode?: "inherit" | "direct" | "pool" | "proxy" | string;
+  proxy_pool_id?: string;
+  proxy_url?: string;
   task_ids: number[];
 };
 
@@ -313,6 +436,9 @@ function schedulePayload(input: ScheduleInput) {
     start_time: input.start_time,
     end_time: input.end_time ?? "",
     start_immediately: input.start_immediately ?? false,
+    proxy_mode: input.proxy_mode ?? "inherit",
+    proxy_pool_id: input.proxy_pool_id ?? "",
+    proxy_url: input.proxy_url ?? "",
     task_ids: input.task_ids,
   };
 }
@@ -323,6 +449,33 @@ export const api = {
   version: () => http<{ version: string }>("/version", { cache: "no-store" }),
   systemMetrics: () => get<SystemMetrics>("/system/metrics"),
 
+  // ---- 一键备份 / 恢复 ----
+  backupStatus: () => get<BackupStatus>("/system/backup/status"),
+  // 备份包可能有数 GB：与任务文件下载一样先 HEAD 校验登录，再交给浏览器直接落盘（cookie 鉴权），不读进内存。
+  downloadBackup: async () => {
+    if (MOCK) throw new ApiError("演示模式不支持备份与恢复", "demo_backup_disabled");
+    const token = getToken();
+    const response = await apiFetch("/api/system/backup/export", {
+      method: "HEAD",
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!response.ok) {
+      const code = response.headers.get("X-Artex-Error-Code") ?? (response.status === 409 ? "backup_busy" : undefined);
+      throw new ApiError(`HEAD /system/backup/export: ${response.status}`, code);
+    }
+    const a = document.createElement("a");
+    a.href = "/api/system/backup/export";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  },
+  restoreBackup: (file: File) =>
+    http<{ ok: boolean; restore_id: string; version: string; created_at: string }>("/system/backup/restore", {
+      method: "POST",
+      body: file,
+      headers: { "Content-Type": "application/octet-stream" },
+    }),
+
   // ---- auth ----
   authStatus: () => get<{ initialized: boolean }>("/auth/status"),
   login: (username: string, password: string) => post<{ token: string }>("/auth/login", { username, password }),
@@ -332,7 +485,66 @@ export const api = {
 
   // ---- tasks ----
   tasks: () =>
-    get<{ tasks: Task[]; active: string }>("/tasks").then((r) => ({ tasks: arr(r.tasks), active: r.active ?? "" })),
+    get<{
+      tasks: Task[];
+      active: string;
+      total?: number;
+      all_total?: number;
+      page?: number;
+      page_size?: number;
+      has_more?: boolean;
+      status_counts?: Record<string, number>;
+    }>("/tasks").then((r) => ({
+      tasks: arr(r.tasks),
+      active: r.active ?? "",
+      total: r.total ?? arr(r.tasks).length,
+      all_total: r.all_total ?? r.total ?? arr(r.tasks).length,
+      page: r.page ?? 1,
+      page_size: r.page_size ?? arr(r.tasks).length,
+      has_more: r.has_more ?? false,
+      status_counts: r.status_counts,
+    })),
+  tasksPage: (opts?: {
+    page?: number;
+    limit?: number;
+    q?: string;
+    status?: string;
+    category?: string;
+    sort?: string;
+    direction?: string;
+  }) => {
+    const p = new URLSearchParams();
+    if (opts?.page != null) p.set("page", String(opts.page));
+    if (opts?.limit != null) p.set("limit", String(opts.limit));
+    if (opts?.q?.trim()) p.set("q", opts.q.trim());
+    if (opts?.status && opts.status !== "all") p.set("status", opts.status);
+    if (opts?.category && opts.category !== "all") p.set("category", opts.category);
+    if (opts?.sort) p.set("sort", opts.sort);
+    if (opts?.direction) p.set("direction", opts.direction);
+    const qs = p.toString();
+    return get<{
+      tasks: Task[];
+      active: string;
+      total?: number;
+      all_total?: number;
+      page?: number;
+      page_size?: number;
+      has_more?: boolean;
+      status_counts?: Record<string, number>;
+    }>(`/tasks${qs ? `?${qs}` : ""}`).then((r) => {
+      const list = arr(r.tasks);
+      return {
+        tasks: list,
+        active: r.active ?? "",
+        total: r.total ?? list.length,
+        all_total: r.all_total ?? r.total ?? list.length,
+        page: r.page ?? opts?.page ?? 1,
+        page_size: r.page_size ?? opts?.limit ?? list.length,
+        has_more: r.has_more ?? false,
+        status_counts: r.status_counts,
+      };
+    });
+  },
   task: (id: string) => get<Task>(`/tasks/${encodeURIComponent(id)}`),
   createTask: (input: {
     name?: string;
@@ -344,6 +556,9 @@ export const api = {
     sourceTaskIds?: string[];
     companyIds?: number[];
     timeoutSeconds?: number;
+    noResultSeconds?: number;
+    noResultMinFindings?: number;
+    noResultMinSeverity?: "" | "low" | "medium" | "high" | "critical";
     seedFirstIntent?: boolean;
     planHeartbeatSeconds?: number;
     shareGlobalAssets?: boolean;
@@ -351,6 +566,7 @@ export const api = {
     workerCount?: number;
     interceptRules?: AssetInterceptRuleInput[];
     schedule?: ScheduleInput;
+    proxyRoute?: { mode: "inherit" | "direct" | "pool" | "proxy"; proxy_pool_id?: string; proxy_url?: string; note?: string };
   }) =>
     post<Task>("/tasks", {
       name: input.name ?? "",
@@ -362,6 +578,9 @@ export const api = {
       source_task_ids: input.sourceTaskIds ?? [],
       company_ids: input.companyIds ?? [],
       timeout_seconds: input.timeoutSeconds ?? 0,
+      no_result_seconds: input.noResultSeconds ?? 0,
+      no_result_min_findings: input.noResultMinFindings ?? 1,
+      no_result_min_severity: input.noResultMinSeverity ?? "",
       seed_first_intent: input.seedFirstIntent ?? false,
       plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 = 后端归一到默认 600(10min)
       share_global_assets: input.shareGlobalAssets ?? false,
@@ -369,7 +588,37 @@ export const api = {
       worker_count: input.workerCount ?? 0, // 0 = 用全局默认 workers
       intercept_rules: input.interceptRules ?? [], // 任务级资产拦截规则
       schedule: input.schedule ? schedulePayload(input.schedule) : undefined,
+      proxy_route: input.proxyRoute && input.proxyRoute.mode !== "inherit" ? input.proxyRoute : undefined,
     }),
+  schedulesWithMeta: (opts?: { page?: number; limit?: number; q?: string }) => {
+    const p = new URLSearchParams();
+    if (opts?.page != null) p.set("page", String(opts.page));
+    if (opts?.limit != null) p.set("limit", String(opts.limit));
+    if (opts?.q?.trim()) p.set("q", opts.q.trim());
+    const qs = p.toString();
+    return get<{
+      schedules: TaskSchedule[];
+      total?: number;
+      page?: number;
+      page_size?: number;
+      has_more?: boolean;
+      server_time?: string;
+      server_timezone?: string;
+      server_utc_offset_minutes?: number;
+    }>(`/schedules${qs ? `?${qs}` : ""}`).then((r) => {
+      const list = arr(r.schedules);
+      return {
+        schedules: list,
+        total: r.total ?? list.length,
+        page: r.page ?? opts?.page ?? 1,
+        page_size: r.page_size ?? opts?.limit ?? list.length,
+        has_more: r.has_more ?? false,
+        server_time: r.server_time,
+        server_timezone: r.server_timezone,
+        server_utc_offset_minutes: r.server_utc_offset_minutes,
+      };
+    });
+  },
   schedules: () => get<{ schedules: TaskSchedule[] }>("/schedules").then((r) => arr(r.schedules)),
   renameSchedule: (id: number, name: string) => patch<TaskSchedule>(`/schedules/${id}/metadata`, { name }),
   updateScheduleRemark: (id: number, remark: string) => patch<TaskSchedule>(`/schedules/${id}/remark`, { remark }),
@@ -382,8 +631,10 @@ export const api = {
   runScheduleNow: (id: number) =>
     post<{ ok: boolean; started: number; errors?: string[] }>(`/schedules/${id}/run-now`, {}),
   taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),
-  updateTask: (id: string, input: { name?: string; pinned?: boolean; remark?: string; share_global_assets?: boolean }) =>
-    patch<Task>(`/tasks/${id}`, input),
+  updateTask: (
+    id: string,
+    input: { name?: string; pinned?: boolean; remark?: string; share_global_assets?: boolean; worker_count?: number },
+  ) => patch<Task>(`/tasks/${id}`, input),
   renameTask: (id: string, name: string) => patch<Task>(`/tasks/${id}`, { name }),
   pinTask: (id: string, pinned: boolean) => patch<Task>(`/tasks/${id}`, { pinned }),
   createTaskCategory: (name: string) => post<TaskCategory>("/task-categories", { name }),
@@ -399,11 +650,19 @@ export const api = {
     }),
   taskTemplates: () => get<{ templates: TaskTemplate[] }>("/task-templates").then((r) => arr(r.templates)),
   createTaskTemplate: (
-    input: Pick<TaskTemplate, "name" | "description" | "goal" | "remark" | "category_id" | "intercept_rules" | "worker_count">,
+    input: Pick<
+      TaskTemplate,
+      "name" | "description" | "goal" | "remark" | "category_id" | "intercept_rules" | "worker_count"
+    >,
   ) => post<TaskTemplate>("/task-templates", input),
   updateTaskTemplate: (
     id: number,
-    input: Partial<Pick<TaskTemplate, "name" | "description" | "goal" | "remark" | "category_id" | "intercept_rules" | "worker_count">>,
+    input: Partial<
+      Pick<
+        TaskTemplate,
+        "name" | "description" | "goal" | "remark" | "category_id" | "intercept_rules" | "worker_count"
+      >
+    >,
   ) => patch<TaskTemplate>(`/task-templates/${id}`, input),
   deleteTaskTemplate: (id: number) => del<{ deleted: number }>(`/task-templates/${id}`),
   updateTaskLLMProfiles: (id: string, llmProfileIds: number[], activeLLMProfileId?: number) =>
@@ -542,6 +801,33 @@ export const api = {
   // 某资产在本任务里关联的意图 / 事实 / 发现（覆盖图节点抽屉用）。
   taskAssetRefs: (id: string, assetId: number) => get<CoverageAssetRefs>(`/tasks/${id}/asset-refs?asset_id=${assetId}`),
 
+  taskFiles: (id: string, path = "") => get<TaskFileListing>(`/tasks/${id}/files?path=${encodeURIComponent(path)}`),
+  taskFilesAll: (id: string) => get<TaskFileListing>(`/tasks/${id}/files/all`),
+  taskFileRead: (id: string, path: string) =>
+    get<WorkspaceFile>(`/tasks/${id}/files/read?path=${encodeURIComponent(path)}`),
+  // Browser downloads stream to disk using the same auth cookie as SSE. Avoid
+  // fetching ZIPs into a Blob, which would buffer the entire archive in memory.
+  taskFileDownload: async (id: string, path: string, archive = false) => {
+    const action = archive ? "archive" : "download";
+    if (!MOCK) {
+      const token = getToken();
+      const response = await apiFetch(`/api/tasks/${id}/files/${action}?path=${encodeURIComponent(path)}`, {
+        method: "HEAD",
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!response.ok) throw new Error(response.status === 404 ? "taskFiles.unavailable" : "taskFiles.failed");
+    }
+    const a = document.createElement("a");
+    a.href = MOCK ? mockTaskFileURL(path, action) : `/api/tasks/${id}/files/${action}?path=${encodeURIComponent(path)}`;
+    a.download = archive ? `${path.split("/").pop() || `task-${id}`}.zip` : path.split("/").pop() || "download";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    if (MOCK && a.href.startsWith("blob:")) setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
+  },
+  taskFilePreview: (id: string, path: string) =>
+    MOCK ? mockTaskFileURL(path, "preview") : `/api/tasks/${id}/files/preview?path=${encodeURIComponent(path)}`,
+
   // ---- workspace file manager (workDir) ----
   workspaceList: (path = "") => get<WorkspaceListing>(`/workspace/list?path=${encodeURIComponent(path)}`),
   workspaceRead: (path: string) => get<WorkspaceFile>(`/workspace/read?path=${encodeURIComponent(path)}`),
@@ -554,7 +840,7 @@ export const api = {
     const fd = new FormData();
     for (const f of files) fd.append("file", f);
     const token = getToken();
-    const r = await fetch(`/api/workspace/upload?path=${encodeURIComponent(dir)}`, {
+    const r = await apiFetch(`/api/workspace/upload?path=${encodeURIComponent(dir)}`, {
       method: "POST",
       headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
       body: fd,
@@ -569,7 +855,7 @@ export const api = {
       blob = new Blob([`（demo）${path} 的下载内容示例。`], { type: "text/plain" });
     } else {
       const token = getToken();
-      const r = await fetch(`/api/workspace/download?path=${encodeURIComponent(path)}`, {
+      const r = await apiFetch(`/api/workspace/download?path=${encodeURIComponent(path)}`, {
         headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
       });
       if (!r.ok) throw new Error(`下载失败: ${r.status}`);
@@ -624,6 +910,30 @@ export const api = {
 
   // ---- companies (企业 + 资产范围；归属唯一来源) ----
   companies: () => get<Company[]>("/companies").then(arr),
+  companiesPage: (opts?: { page?: number; limit?: number; q?: string }) => {
+    const p = new URLSearchParams();
+    p.set("page", String(opts?.page ?? 1));
+    p.set("limit", String(opts?.limit ?? 50));
+    if (opts?.q?.trim()) p.set("q", opts.q.trim());
+    return get<{
+      items?: Company[];
+      companies?: Company[];
+      total?: number;
+      page?: number;
+      page_size?: number;
+      has_more?: boolean;
+    }>(`/companies?${p.toString()}`).then((r) => {
+      const list = arr(r.items ?? r.companies);
+      return {
+        items: list,
+        companies: list,
+        total: r.total ?? list.length,
+        page: r.page ?? opts?.page ?? 1,
+        page_size: r.page_size ?? opts?.limit ?? list.length,
+        has_more: r.has_more ?? false,
+      };
+    });
+  },
   createCompany: (name: string, scope: CompanyScopeRule[]) =>
     post<{ id: number; created: boolean; scope_added?: number; scope_invalid?: number; scope_errors?: string[] }>(
       "/companies",
@@ -689,19 +999,24 @@ export const api = {
       method: "DELETE",
       body: JSON.stringify({ reason }),
     }),
-  findingCaseSuggestions: (task?: string) =>
-    get<FindingCaseSuggestion[]>(
-      `/exploration/finding-case-suggestions${task ? `?task_id=${encodeURIComponent(task)}` : ""}`,
+  autoMergeFindings: (filters?: Omit<FindingQuery, "page" | "pageSize">) =>
+    post<{ runs: { conversation_id: number; task_id: string }[]; skipped_busy?: number }>(
+      "/exploration/finding-case-review",
+      filters
+        ? {
+            filters: {
+              severity: filters.severity && filters.severity !== "all" ? filters.severity : undefined,
+              status: filters.status && filters.status !== "all" ? filters.status : undefined,
+              vulnclass: filters.vulnclass && filters.vulnclass !== "all" ? filters.vulnclass : undefined,
+              task_id: filters.task && filters.task !== "all" ? filters.task : undefined,
+              q: filters.query || undefined,
+              from: filters.from || undefined,
+              to: filters.to || undefined,
+              asset_scope: filters.assetScope || undefined,
+            },
+          }
+        : {},
     ),
-  resolveFindingCaseSuggestion: (id: string, accept: boolean, excludeIds?: string[]) =>
-    post<{ case_id: string }>(`/exploration/finding-case-suggestions/${id}`, {
-      accept,
-      ...(excludeIds && excludeIds.length > 0 ? { exclude_ids: excludeIds } : {}),
-    }),
-  reviewFindingCases: (ids: string[]) =>
-    post<{ runs: { conversation_id: number; task_id: string }[] }>("/exploration/finding-case-review", {
-      finding_ids: ids,
-    }),
   regenerateFindingCase: (id: string, contextTask?: string) =>
     post<{ runs: { conversation_id: number; task_id: string }[] }>(
       `/exploration/finding-case-review${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
@@ -729,7 +1044,7 @@ export const api = {
       for (const [k, v] of findingFilterParams(opts.filters)) p.set(k, v);
     }
     const token = getToken();
-    const r = await fetch(`/api/exploration/findings/export?${p.toString()}`, {
+    const r = await apiFetch(`/api/exploration/findings/export?${p.toString()}`, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     });
     if (!r.ok) throw new Error(`export: ${r.status}`);
@@ -807,7 +1122,7 @@ export const api = {
     contextTask?: string,
   ) => {
     const token = getToken();
-    const response = await fetch(
+    const response = await apiFetch(
       `/api/exploration/findings/${id}/traffic/${bindingId}/body?side=${side}&download=1${contextTask ? `&context_task=${encodeURIComponent(contextTask)}` : ""}`,
       { headers: token ? { Authorization: `Bearer ${token}` } : {} },
     );
@@ -827,13 +1142,46 @@ export const api = {
   findingLineage: (id: string) => get<{ nodes: TaskNode[]; edges: Edge[] }>(`/exploration/findings/${id}/lineage`),
   setFindingStatus: (id: string, status: FindingStatus) => patch<Finding>(`/exploration/findings/${id}`, { status }),
   setFindingSeverity: (id: string, severity: Severity) => patch<Finding>(`/exploration/findings/${id}`, { severity }),
-  // 一次保存漏洞的名称/类别/严重等级(发现列表行内编辑用),只传出现的字段。
+  // 保存漏洞的可编辑字段(列表行内编辑与详情页编辑/备注共用),只传出现的字段。
   updateFinding: (
     id: string,
-    fields: { name?: string; vulnclass?: string; severity?: Severity; status?: FindingStatus },
+    fields: {
+      name?: string;
+      vulnclass?: string;
+      severity?: Severity;
+      status?: FindingStatus;
+      summary?: string;
+      evidence?: string;
+      report?: string;
+      remark?: string;
+    },
   ) => patch<Finding>(`/exploration/findings/${id}`, fields),
   // 删除漏洞:移除 findings 记录 + 来源探索节点(从发现列表/任务发现 Tab/探索图一并消失)。
   deleteFinding: (id: string) => del<{ deleted: boolean; id: number }>(`/exploration/findings/${id}`),
+  // 批量一键清理漏洞:按范围(当前筛选/全部/已勾选)移除 findings 记录及来源探索节点。
+  cleanupFindings: (opts: {
+    scope: "filtered" | "all" | "selected";
+    filters?: Omit<FindingQuery, "page" | "pageSize">;
+    ids?: string[];
+  }) => {
+    const body: Record<string, unknown> = { scope: opts.scope };
+    if (opts.scope === "selected") {
+      body.ids = opts.ids ?? [];
+    } else if (opts.scope === "filtered" && opts.filters) {
+      const f = opts.filters;
+      body.filters = {
+        ...(f.severity && f.severity !== "all" ? { severity: f.severity } : {}),
+        ...(f.status && f.status !== "all" ? { status: f.status } : {}),
+        ...(f.vulnclass && f.vulnclass !== "all" ? { vulnclass: f.vulnclass } : {}),
+        ...(f.task && f.task !== "all" ? { task_id: f.task } : {}),
+        ...(f.query?.trim() ? { q: f.query.trim() } : {}),
+        ...(f.from ? { from: f.from } : {}),
+        ...(f.to ? { to: f.to } : {}),
+        ...(f.assetScope ? { asset_scope: f.assetScope } : {}),
+      };
+    }
+    return del<{ deleted: number }>("/exploration/findings", body);
+  },
   findingRetests: (id: string) =>
     get<{ retests: FindingRetest[] }>(`/exploration/findings/${encodeURIComponent(id)}/retests`).then((r) =>
       arr(r.retests),
@@ -944,6 +1292,9 @@ export const api = {
     q = "",
     opts: {
       taskId?: string;
+      scope?: string;
+      ownerId?: string;
+      containerId?: string;
       body?: string;
       path?: string;
       status?: string;
@@ -956,6 +1307,9 @@ export const api = {
     get<TrafficResp>(
       `/traffic?page=${page}&size=${size}` +
         (opts.taskId ? `&task_id=${encodeURIComponent(opts.taskId)}` : "") +
+        (opts.scope && opts.scope !== "all" ? `&scope=${encodeURIComponent(opts.scope)}` : "") +
+        (opts.ownerId ? `&owner_id=${encodeURIComponent(opts.ownerId)}` : "") +
+        (opts.containerId ? `&container_id=${encodeURIComponent(opts.containerId)}` : "") +
         (host ? `&host=${encodeURIComponent(host)}` : "") +
         (method && method !== "all" ? `&method=${encodeURIComponent(method)}` : "") +
         (q ? `&q=${encodeURIComponent(q)}` : "") +
@@ -978,7 +1332,25 @@ export const api = {
 
   // ---- app settings (runtime toggles) ----
   intelligence: (scope: "tasks" | "assets", id: string, query: URLSearchParams) =>
-    get<IntelligencePage>(`/${scope}/${id}/intelligence?${query.toString()}`),
+    get<IntelligencePage>(`/${scope}/${id}/intelligence?${query.toString()}`).then((page) => {
+      if (
+        !page ||
+        !Array.isArray(page.items) ||
+        !page.counts ||
+        typeof page.counts !== "object" ||
+        Array.isArray(page.counts) ||
+        !["credential", "lead", "sensitive_data"].every((kind) => {
+          const count = page.counts[kind as keyof typeof page.counts];
+          return Number.isSafeInteger(count) && count >= 0;
+        }) ||
+        !Number.isSafeInteger(page.total) ||
+        page.total < 0 ||
+        typeof page.enabled !== "boolean"
+      ) {
+        throw new ApiError("情报数据响应不完整，请刷新后重试", "intelligence_response_invalid");
+      }
+      return page;
+    }),
   intelligenceDetail: (scope: "tasks" | "assets", id: string, intelligenceId: number) =>
     get<TaskIntelligence>(`/${scope}/${id}/intelligence/${intelligenceId}`),
   updateIntelligence: (taskId: number, intelligenceId: number, status: string) =>
@@ -994,6 +1366,20 @@ export const api = {
   setBasicAuthSettings: (settings: { enabled: boolean; username: string; password: string }) =>
     put<{ enabled: boolean; username: string; password_set: boolean }>("/settings/basic-auth", settings),
   setSettings: (patch: Partial<Settings>) => put<Settings>(`/settings`, patch),
+
+  // ---- MCP 服务端（ARTEX 对外暴露的 /mcp）：开关、访问令牌、调用审计 ----
+  mcpServerSettings: () => get<McpServerSettings>("/mcp-server/settings"),
+  setMcpServerEnabled: (enabled: boolean) => put<McpServerSettings>("/mcp-server/settings", { enabled }),
+  setMcpServerAccess: (access: { allowed_ips: string[]; trusted_proxies: string[] }) =>
+    put<McpServerSettings>("/mcp-server/settings", access),
+  mcpServerTokens: () => get<{ tokens: McpServerToken[] }>("/mcp-server/tokens").then((r) => arr(r.tokens)),
+  // 明文令牌只在创建响应里返回这一次。
+  createMcpServerToken: (input: McpServerTokenInput) =>
+    post<{ token: string; item: McpServerToken }>("/mcp-server/tokens", input),
+  revokeMcpServerToken: (id: number) => post<{ ok: boolean }>(`/mcp-server/tokens/${id}/revoke`),
+  deleteMcpServerToken: (id: number) => del<{ ok: boolean }>(`/mcp-server/tokens/${id}`),
+  mcpServerAudit: (limit = 50) =>
+    get<{ entries: McpServerAuditEntry[] }>(`/mcp-server/audit?limit=${limit}`).then((r) => arr(r.entries)),
   // Run a real "test" search with the given (or saved) config to verify it works.
   testWebSearch: (patch: {
     web_search_backend?: string;
@@ -1040,7 +1426,15 @@ export const api = {
   // ---- 漏洞 IM 推送 ----
   // 渠道是多实例资源（同一类型可配多个机器人、各有过滤规则），因此独立成组，
   // 不塞进扁平的 settings 键值里。
-  notifyMeta: () => get<NotificationMeta>(`/notify/meta`),
+  notifyMeta: () =>
+    get<NotificationMeta>(`/notify/meta`).then((meta) => {
+      // An empty demo/proxy response must enter the page's load-error path,
+      // rather than crash the render when it reads kinds.find or stats.
+      if (!meta || !Array.isArray(meta.kinds) || !meta.stats || !meta.defaults) {
+        throw new Error("通知配置响应不完整，请刷新后重试");
+      }
+      return meta;
+    }),
   notifyChannels: () => get<{ channels: NotificationChannel[] }>(`/notify/channels`).then((r) => arr(r.channels)),
   notifyCreateChannel: (payload: {
     name: string;
@@ -1081,7 +1475,7 @@ export const api = {
   report: async (task?: string) => {
     if (MOCK) return mockReport(task);
     const token = getToken();
-    const r = await fetch(`/api/report${tq(task)}`, {
+    const r = await apiFetch(`/api/report${tq(task)}`, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     });
     if (!r.ok) throw new Error(`report: ${r.status}`);
@@ -1109,7 +1503,7 @@ export const api = {
     const fd = new FormData();
     for (const f of files) fd.append("file", f);
     const token = getToken();
-    const r = await fetch(`/api/chat/upload?scope=${scope}&id=${encodeURIComponent(id)}`, {
+    const r = await apiFetch(`/api/chat/upload?scope=${scope}&id=${encodeURIComponent(id)}`, {
       method: "POST",
       headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
       body: fd,
@@ -1220,6 +1614,30 @@ export const api = {
 
   // ---- conversations (chat page) ----
   conversations: () => get<{ conversations: Conversation[] }>("/conversations").then((r) => arr(r.conversations)),
+  conversationsPage: (opts?: { page?: number; limit?: number; q?: string; agent_key?: string }) => {
+    const p = new URLSearchParams();
+    if (opts?.page != null) p.set("page", String(opts.page));
+    if (opts?.limit != null) p.set("limit", String(opts.limit));
+    if (opts?.q?.trim()) p.set("q", opts.q.trim());
+    if (opts?.agent_key?.trim()) p.set("agent_key", opts.agent_key.trim());
+    const qs = p.toString();
+    return get<{
+      conversations: Conversation[];
+      total?: number;
+      page?: number;
+      page_size?: number;
+      has_more?: boolean;
+    }>(`/conversations${qs ? `?${qs}` : ""}`).then((r) => {
+      const list = arr(r.conversations);
+      return {
+        conversations: list,
+        total: r.total ?? list.length,
+        page: r.page ?? opts?.page ?? 1,
+        page_size: r.page_size ?? opts?.limit ?? list.length,
+        has_more: r.has_more ?? false,
+      };
+    });
+  },
   createConversation: (agent_key: string, title = "", llm_profile_id?: number | null) =>
     post<Conversation>("/conversations", { agent_key, title, llm_profile_id: llm_profile_id ?? null }),
   updateConversation: (id: number, input: { title?: string; pinned?: boolean }) =>
@@ -1369,7 +1787,7 @@ export const api = {
     const fd = new FormData();
     fd.append("file", file);
     const token = getToken();
-    const r = await fetch(`/api/skills/upload${overwrite ? "?overwrite=true" : ""}`, {
+    const r = await apiFetch(`/api/skills/upload${overwrite ? "?overwrite=true" : ""}`, {
       method: "POST",
       body: fd,
       headers: token ? { Authorization: `Bearer ${token}` } : {},
@@ -1427,7 +1845,17 @@ export const api = {
     post<{ ok: boolean; enabled: boolean }>(`/asset-intercept/rules/${id}/toggle`, { enabled }),
 
   // ---- intercept pending (ask) ----
-  interceptPending: () => get<{ pending: InterceptPending[] }>("/intercept/pending").then((r) => arr(r.pending)),
+  interceptPending: (taskId?: string) =>
+    get<{ pending: InterceptPending[] }>(
+      taskId ? `/intercept/pending?task_id=${encodeURIComponent(taskId)}` : "/intercept/pending",
+    ).then((r) => arr(r.pending)),
+  interceptPendingSummary: (taskId?: string): Promise<InterceptPendingSummary> =>
+    get<{ count?: number; agent_names?: string[] }>(
+      taskId ? `/intercept/pending/summary?task_id=${encodeURIComponent(taskId)}` : "/intercept/pending/summary",
+    ).then((r) => ({
+      count: r.count ?? 0,
+      agent_names: arr(r.agent_names),
+    })),
   interceptGetOne: (id: number) => get<InterceptPending>(`/intercept/pending/${id}`),
   interceptDecide: (id: number, decision: "allowed" | "denied") =>
     post<{ ok: boolean }>(`/intercept/pending/${id}/decide`, { decision }),
@@ -1437,28 +1865,45 @@ export const api = {
     ),
   interceptDetail: (id: number) => get<InterceptDetail>(`/intercept/history/${id}`),
   interceptHistory: () => get<{ items: InterceptApprovalRow[] }>("/intercept/history").then((r) => arr(r.items)),
-  interceptHistoryPage: (page = 1, size = 20, filter: InterceptApprovalFilter = {}) =>
-    get<{ items: InterceptApprovalRow[]; total?: number }>(
-      `/intercept/history?${interceptPageQuery(page, size, filter)}`,
-    ).then((r) => ({
+  interceptHistoryPage: (page = 1, size = 20, filter: InterceptApprovalFilter = {}): Promise<InterceptApprovalPage> =>
+    get<{
+      items: InterceptApprovalRow[];
+      total?: number;
+      total_approximate?: boolean;
+      total_capped?: boolean;
+      has_more?: boolean;
+    }>(`/intercept/history?${interceptPageQuery(page, size, filter)}`).then((r) => ({
       items: arr(r.items),
       total: r.total ?? r.items?.length ?? 0,
+      total_approximate: Boolean(r.total_approximate),
+      total_capped: Boolean(r.total_capped),
+      has_more: Boolean(r.has_more),
     })),
-  interceptTask: (taskId: string) =>
-    get<{ items: InterceptApprovalRow[] }>(`/intercept/task/${taskId}`).then((r) => arr(r.items)),
-  interceptTaskPage: (taskId: string, page = 1, size = 20, filter: InterceptApprovalFilter = {}) =>
-    get<{ items: InterceptApprovalRow[]; total?: number }>(
-      `/intercept/task/${encodeURIComponent(taskId)}?${interceptPageQuery(page, size, filter)}`,
-    ).then((r) => ({
+  interceptTaskPage: (
+    taskId: string,
+    page = 1,
+    size = 20,
+    filter: InterceptApprovalFilter = {},
+  ): Promise<InterceptApprovalPage> =>
+    get<{
+      items: InterceptApprovalRow[];
+      total?: number;
+      total_approximate?: boolean;
+      total_capped?: boolean;
+      has_more?: boolean;
+    }>(`/intercept/task/${encodeURIComponent(taskId)}?${interceptPageQuery(page, size, filter)}`).then((r) => ({
       items: arr(r.items),
       total: r.total ?? r.items?.length ?? 0,
+      total_approximate: Boolean(r.total_approximate),
+      total_capped: Boolean(r.total_capped),
+      has_more: Boolean(r.has_more),
     })),
 
   // ---- intercept tool-config (全局工具拦截范围) ----
   interceptGetToolConfig: async (): Promise<{ enabled_tools: string[] }> => {
     if (MOCK) return { enabled_tools: ["bash"] };
     const token = getToken();
-    const r = await fetch("/api/intercept/tool-config", {
+    const r = await apiFetch("/api/intercept/tool-config", {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     });
     if (!r.ok) throw new Error(await r.text());
@@ -1467,7 +1912,7 @@ export const api = {
   interceptSetToolConfig: async (enabledTools: string[]): Promise<void> => {
     if (MOCK) return;
     const token = getToken();
-    const r = await fetch("/api/intercept/tool-config", {
+    const r = await apiFetch("/api/intercept/tool-config", {
       method: "PUT",
       headers: {
         "Content-Type": "application/json",
@@ -1530,4 +1975,134 @@ export const api = {
   // 202 即返回，实际下载在后台跑，进度走 /api/update/stream。
   applyUpdate: () => post<{ ok: boolean; target: string }>(`/update/apply`),
   rollbackUpdate: () => post<{ ok: boolean }>(`/update/rollback`),
+
+  // ---- Sandbox container isolation ----
+  sandboxStatus: (withStats = false) => get<SandboxGlobalStatus>(`/sandbox/status${withStats ? "?stats=1" : ""}`),
+  updateSandboxSettings: (ov: SandboxRuntimeOverrides) => put<SandboxGlobalStatus>("/sandbox/settings", ov),
+  pruneSandboxContainers: () => post<{ removed: number }>("/sandbox/prune"),
+  sandboxContainer: (scope: string, ownerID: string, withStats = true) =>
+    get<SandboxContainerInfo>(
+      `/sandbox/containers/${encodeURIComponent(scope)}/${encodeURIComponent(ownerID)}${withStats ? "" : "?stats=0"}`,
+    ),
+  startSandboxContainer: (scope: string, ownerID: string) =>
+    post<SandboxContainerInfo>(`/sandbox/containers/${encodeURIComponent(scope)}/${encodeURIComponent(ownerID)}/start`),
+  stopSandboxContainer: (scope: string, ownerID: string) =>
+    post<SandboxContainerInfo>(`/sandbox/containers/${encodeURIComponent(scope)}/${encodeURIComponent(ownerID)}/stop`),
+  recreateSandboxContainer: (
+    scope: string,
+    ownerID: string,
+    opts?: { pause_task?: boolean; clear_workspace?: boolean },
+  ) =>
+    post<SandboxContainerInfo>(
+      `/sandbox/containers/${encodeURIComponent(scope)}/${encodeURIComponent(ownerID)}/recreate`,
+      opts ?? {},
+    ),
+  removeSandboxContainer: (scope: string, ownerID: string) =>
+    del<{ removed: string }>(`/sandbox/containers/${encodeURIComponent(scope)}/${encodeURIComponent(ownerID)}`),
+  taskSandbox: (taskID: string, withStats = true) =>
+    get<SandboxContainerInfo>(`/tasks/${encodeURIComponent(taskID)}/sandbox${withStats ? "" : "?stats=0"}`),
+  startTaskSandbox: (taskID: string) =>
+    post<SandboxContainerInfo>(`/tasks/${encodeURIComponent(taskID)}/sandbox/start`),
+  stopTaskSandbox: (taskID: string, pauseTask = false) =>
+    post<SandboxContainerInfo>(`/tasks/${encodeURIComponent(taskID)}/sandbox/stop`, { pause_task: pauseTask }),
+  recreateTaskSandbox: (taskID: string, opts?: { pause_task?: boolean; clear_workspace?: boolean }) =>
+    post<SandboxContainerInfo>(`/tasks/${encodeURIComponent(taskID)}/sandbox/recreate`, opts ?? {}),
+
+  // ---- Proxy Egress Blacklist (#218) ----
+  egressBlacklist: () => get<EgressBlacklistState>("/proxy/blacklist"),
+  updateEgressBlacklistSettings: (syncAssetIntercept: boolean) =>
+    put<EgressBlacklistState>("/proxy/blacklist/settings", { sync_asset_intercept: syncAssetIntercept }),
+  createEgressBlacklistRule: (rule: {
+    enabled?: boolean;
+    kind: string;
+    pattern: string;
+    port?: number;
+    note?: string;
+  }) => post<EgressBlacklistRule>("/proxy/blacklist/rules", rule),
+  updateEgressBlacklistRule: (
+    id: string,
+    patch: { enabled?: boolean; kind?: string; pattern?: string; port?: number; note?: string },
+  ) => put<EgressBlacklistRule>(`/proxy/blacklist/rules/${encodeURIComponent(id)}`, patch),
+  deleteEgressBlacklistRule: (id: string) =>
+    del<{ deleted: string }>(`/proxy/blacklist/rules/${encodeURIComponent(id)}`),
+  clearEgressBlockEvents: () => del<{ cleared: boolean }>("/proxy/blacklist/events"),
+
+  // ---- Non-HTTP Traffic (TCP/UDP Flows & DNS Queries, #218 Phase 3/4) ----
+  trafficFlows: (params?: {
+    protocol?: string;
+    action?: string;
+    task_id?: string;
+    scope?: string;
+    owner_id?: string;
+    container_id?: string;
+    q?: string;
+    page?: number;
+    size?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.protocol && params.protocol !== "all") qs.set("protocol", params.protocol);
+    if (params?.action && params.action !== "all") qs.set("action", params.action);
+    if (params?.task_id) qs.set("task_id", params.task_id);
+    if (params?.scope) qs.set("scope", params.scope);
+    if (params?.owner_id) qs.set("owner_id", params.owner_id);
+    if (params?.container_id) qs.set("container_id", params.container_id);
+    if (params?.q) qs.set("q", params.q);
+    if (params?.page !== undefined) qs.set("page", String(params.page));
+    if (params?.size !== undefined) qs.set("size", String(params.size));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return get<TrafficNetFlowsResp>(`/traffic/flows${suffix}`);
+  },
+  trafficFlowDetail: (id: string) => get<TrafficNetFlow>(`/traffic/flows/${encodeURIComponent(id)}`),
+  deleteTrafficFlows: (taskId?: string) =>
+    del<{ deleted: number }>(`/traffic/flows${taskId ? `?task_id=${encodeURIComponent(taskId)}` : ""}`),
+  trafficDNS: (params?: {
+    qtype?: string;
+    rcode?: string;
+    action?: string;
+    task_id?: string;
+    scope?: string;
+    owner_id?: string;
+    container_id?: string;
+    q?: string;
+    page?: number;
+    size?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.qtype && params.qtype !== "ALL") qs.set("qtype", params.qtype);
+    if (params?.rcode && params.rcode !== "ALL") qs.set("rcode", params.rcode);
+    if (params?.action && params.action !== "all") qs.set("action", params.action);
+    if (params?.task_id) qs.set("task_id", params.task_id);
+    if (params?.scope) qs.set("scope", params.scope);
+    if (params?.owner_id) qs.set("owner_id", params.owner_id);
+    if (params?.container_id) qs.set("container_id", params.container_id);
+    if (params?.q) qs.set("q", params.q);
+    if (params?.page !== undefined) qs.set("page", String(params.page));
+    if (params?.size !== undefined) qs.set("size", String(params.size));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return get<TrafficDNSResp>(`/traffic/dns${suffix}`);
+  },
+  deleteTrafficDNS: (taskId?: string) =>
+    del<{ deleted: number }>(`/traffic/dns${taskId ? `?task_id=${encodeURIComponent(taskId)}` : ""}`),
+
+  // ---- Per-Container Proxy Routes & Transparent Gateway (#218 Phase 3/4) ----
+  proxyRoutes: () => get<ProxyRoutesState>("/proxy/routes"),
+  proxyRoute: (scope: string, ownerId: string) =>
+    get<ContainerRouteStatusItem & { global_proxy?: string }>(
+      `/proxy/routes/${encodeURIComponent(scope)}/${encodeURIComponent(ownerId)}`,
+    ),
+  putProxyRoute: (
+    scope: string,
+    ownerId: string,
+    body: { mode: string; proxy_pool_id?: string; proxy_url?: string; note?: string },
+  ) => put<ContainerProxyRoute>(`/proxy/routes/${encodeURIComponent(scope)}/${encodeURIComponent(ownerId)}`, body),
+  deleteProxyRoute: (scope: string, ownerId: string) =>
+    del<{ deleted: string }>(`/proxy/routes/${encodeURIComponent(scope)}/${encodeURIComponent(ownerId)}`),
+  updateGatewaySettings: (body: { udp_policy?: string; dns_upstream?: string; store_error_traffic?: boolean }) =>
+    put<{ udp_policy: string; dns_upstream: string; store_error_traffic: boolean }>("/proxy/gateway/settings", body),
+
+  // ---- Annual Wrapped Report (#229) ----
+  annualReport: (year = 2026, refresh = false) =>
+    get<AnnualReport>(`/reports/annual?year=${year}${refresh ? "&refresh=1" : ""}`),
+  markAnnualReportSeen: (year = 2026) =>
+    post<{ ok: boolean; year: number; seen: boolean }>("/reports/annual/seen", { year }),
 };
